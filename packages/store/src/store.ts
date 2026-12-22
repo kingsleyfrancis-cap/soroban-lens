@@ -113,6 +113,9 @@ export interface EventStore {
   /** Per-contract counts and first/last ledger for events mentioning `address`. */
   summarizeAddress(address: string): Promise<AddressContractSummary[]>;
 
+  /** Summary for one ledger, or null if no indexed events exist for it. */
+  getLedgerSummary(sequence: number): Promise<{ ledger: number; closedAt: string; eventCount: number } | null>;
+
   /**
    * Distinct values at one topic position for a contract, for building
    * filter UIs. A bare number keeps its old meaning (`limit`); an options
@@ -137,6 +140,13 @@ export interface EventStore {
    * `limit`, `cursor` and `order` are ignored.
    */
   countByTimeBucket(query: EventQuery, bucket: TimeBucket): Promise<TimeBucketCount[]>;
+
+  /**
+   * Top addresses by event count, grouped by an address-typed field.
+   * `field` can be `topic0`..`topic3` or `value`.
+   * `limit` caps the number of results.
+   */
+  listTopAddresses(contractId: string, field: string, limit?: number): Promise<{ address: string; count: number }[]>;
 
   getStats(): Promise<StoreStats>;
 

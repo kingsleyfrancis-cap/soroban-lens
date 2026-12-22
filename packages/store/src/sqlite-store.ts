@@ -699,6 +699,32 @@ export class SqliteEventStore implements EventStore {
     }));
   }
 
+  async listTopAddresses(
+    contractId: string,
+    field: string,
+    limit?: number,
+  ): Promise<{ address: string; count: number }[]> {
+    const normalizedLimit = normaliseLimit(limit ?? 50);
+    const column = field;
+    const validFields = ['topic0', 'topic1', 'topic2', 'topic3', 'value'];
+    if (!validFields.includes(field)) {
+      throw new RangeError(
+        `'field' must be one of ${validFields.join(', ')}, got "${field}".`,
+      );
+    }
+    const rows = this.#db
+      .prepare(
+        `SELECT ${column} AS address, COUNT(*) AS count
+         FROM events
+         WHERE contract_id = ? AND ${column} IS NOT NULL
+         GROUP BY ${column}
+         ORDER BY count DESC
+         LIMIT ?`,
+      )
+      .all(contractId, normalizedLimit) as { address: string; count: number }[];
+    return rows.map((r) => ({ address: r.address, count: r.count }));
+  }
+
   async listTopics(
     contractId: string,
     options: number | ListTopicsOptions = {},
@@ -737,6 +763,17 @@ export class SqliteEventStore implements EventStore {
       )
       .all(normaliseLimit(limit)) as { topic: string; count: number }[];
     return rows.map((r) => ({ topic: r.topic, count: r.count }));
+  }
+
+  async getLedgerSummary(sequence: number): Promise<{ ledger: number; closedAt: string; eventCount: number } | null> {
+    const row = this.#db
+      .prepare(
+        `SELECT ledger, MIN(ledger_closed_at) AS closed_at, COUNT(*) AS event_count
+         FROM events WHERE ledger = ?`,
+      )
+      .get(sequence) as { ledger: number; closed_at: string | null; event_count: number } | undefined;
+    if (!row || row.event_count === 0 || row.closed_at === null) return null;
+    return { ledger: row.ledger, closedAt: row.closed_at, eventCount: row.event_count };
   }
 
   async countByTimeBucket(query: EventQuery, bucket: TimeBucket): Promise<TimeBucketCount[]> {

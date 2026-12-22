@@ -31,6 +31,7 @@ import { wantsProblemJson, PROBLEM_CONTENT_TYPE } from './errors.js';
 import {
   assertAddress,
   assertContractId,
+  assertLedgerSequence,
   assertTxHash,
   parseActivityQuery,
   parseEventQuery,
@@ -409,6 +410,31 @@ const routes: Route[] = [
   },
   {
     method: 'GET',
+    pattern: /^\/ledgers\/([^/]+)$/,
+    handler: async ({ params, query, accept, store, specs, options }) => {
+      const sequence = assertLedgerSequence(decodeURIComponent(params[0] as string));
+      const summary = await store.getLedgerSummary(sequence);
+      if (!summary) {
+        const stats = await store.getStats();
+        const min = stats.minLedger;
+        const max = stats.maxLedger;
+        const range = min !== null && max !== null ? ` Indexed range is ${min}-${max}.` : ' No ledgers are indexed yet.';
+        throw ApiError.notFound(`No indexed events for ledger ${sequence}.${range}`);
+      }
+      const fields = parseFields(query);
+      const eventQuery = { ...parseEventQuery(query), fromLedger: sequence, toLedger: sequence };
+      if (negotiatesNdjson(query, accept)) {
+        return { stream: ndjsonExport(store, specs, fields, eventQuery, options.ndjsonMaxRows ?? DEFAULT_NDJSON_MAX_ROWS) };
+      }
+      if (wantsCsv(query, accept)) {
+        return { stream: csvExport(store, eventQuery, `ledger-${sequence}-events.csv`) };
+      }
+      const page = await store.queryEvents(eventQuery);
+      return { body: { ...summary, ...page, events: selectFields(await specs.annotate(page.events), fields) } };
+    },
+  },
+  {
+    method: 'GET',
     pattern: /^\/contracts$/,
     handler: async ({ store, query, options }) => {
       const limit = parseLimit(query);
@@ -573,7 +599,7 @@ const routes: Route[] = [
     // which is different from a lookup that found nothing (source "none").
     method: 'GET',
     pattern: /^\/contracts\/([^/]+)\/spec$/,
-    handler: async ({ params, store }) => {
+    handler: async ({ params, store, options: { req } }) => {
       const contractId = assertContractId(decodeURIComponent(params[0] as string));
       const record = await store.getContractSpec(contractId);
       if (!record) {
@@ -588,8 +614,22 @@ const routes: Route[] = [
       } catch {
         // Unparseable stored entries: report the record, with no events.
       }
-      const { entriesXdr: _entries, ...summary } = record;
-      return { body: { ...summary, events } };
+      const { entriesXdr: _entries, wasmHash, ...summary } = record;
+      const etag = wasmHash ? `W/"${wasmHash}"` : undefined;
+      const ifNoneMatch = req.headers['if-none-match'];
+      if (ifNoneMatch !== undefined && etag !== undefined) {
+        const opaque = (tag: string): string => tag.trim().replace(/^W\//, '');
+        const match = Array.isArray(ifNoneMatch)
+          ? ifNoneMatch.some((candidate) => candidate.trim() === '*' || opaque(candidate) === opaque(etag))
+          : ifNoneMatch.trim() === '*' || opaque(ifNoneMatch) === opaque(etag);
+        if (match) {
+          return { status: 304 };
+        }
+      }
+      return {
+        body: { ...summary, events },
+        etag,
+      };
     },
   },
   {
@@ -603,9 +643,29 @@ const routes: Route[] = [
   },
   {
     method: 'GET',
+    pattern: /^\/contracts\/([^/]+)\/top-addresses$/,
+    handler: async ({ params, query, store }) => {
+      const contractId = assertContractId(decodeURIComponent(params[0] as string));
+      const field = query.get('field') ?? 'topic0';
+      const limit = parseLimit(query);
+      return { body: { contractId, addresses: await store.listTopAddresses(contractId, field, limit) } };
+    },
+  },
+  {
+    method: 'GET',
     pattern: /^\/events$/,
     etag: true,
     handler: async ({ query, accept, store, specs, options }) => {
+      if (query.get('count') === 'only') {
+        const eventQuery = parseEventQuery(query);
+        const page = await store.queryEvents(eventQuery);
+        return {
+          body: {
+            total: page.total,
+            exact: !page.totalIsEstimate,
+          },
+        };
+      }
       const csv = wantsCsv(query, accept);
       const ndjson = !csv && negotiatesNdjson(query, accept);
       const ndjsonCap = options.ndjsonMaxRows ?? DEFAULT_NDJSON_MAX_ROWS;
@@ -666,11 +726,13 @@ const routes: Route[] = [
       const filter = parseEventQuery(query);
       const contractId = query.get('contractId');
       const resumeFrom = lastEventId(req, query);
+      const key = clientKey(req, trustProxy, auth.presentedKey(req));
       await streams.subscribe(
         req,
         res,
         { ...filter, ...(contractId ? { contractId: assertContractId(contractId) } : {}) },
         resumeFrom,
+        key,
       );
       return { body: null, handled: true };
     },

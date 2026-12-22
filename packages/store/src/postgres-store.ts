@@ -621,6 +621,17 @@ export class PostgresEventStore implements EventStore {
     };
   }
 
+  async getLedgerSummary(sequence: number): Promise<{ ledger: number; closedAt: string; eventCount: number } | null> {
+    const { rows } = await this.#pool.query(
+      `SELECT ledger, MIN(ledger_closed_at) AS closed_at, COUNT(*)::int AS event_count
+       FROM events WHERE ledger = $1`,
+      [sequence],
+    );
+    const row = rows[0];
+    if (!row || Number(row['event_count']) === 0 || row['closed_at'] == null) return null;
+    return { ledger: Number(row['ledger']), closedAt: String(row['closed_at']), eventCount: Number(row['event_count']) };
+  }
+
   async summarizeAddress(address: string): Promise<AddressContractSummary[]> {
     const muxedAddress = parseMuxedAddress(address);
     const { rows } = await this.#pool.query(
@@ -640,6 +651,30 @@ export class PostgresEventStore implements EventStore {
       firstLedger: Number(r['first_ledger']),
       lastLedger: Number(r['last_ledger']),
     }));
+  }
+
+  async listTopAddresses(
+    contractId: string,
+    field: string,
+    limit?: number,
+  ): Promise<{ address: string; count: number }[]> {
+    const normalizedLimit = normaliseLimit(limit ?? 50);
+    const validFields = ['topic0', 'topic1', 'topic2', 'topic3', 'value'];
+    if (!validFields.includes(field)) {
+      throw new RangeError(
+        `'field' must be one of ${validFields.join(', ')}, got "${field}".`,
+      );
+    }
+    const { rows } = await this.#pool.query(
+      `SELECT ${field} AS address, COUNT(*)::int AS count
+       FROM events
+       WHERE contract_id = $1 AND ${field} IS NOT NULL
+       GROUP BY ${field}
+       ORDER BY count DESC, address COLLATE "C" ASC
+       LIMIT $2`,
+      [contractId, normalizedLimit],
+    );
+    return rows.map((r) => ({ address: String(r['address']), count: Number(r['count']) }));
   }
 
   async listTopics(
